@@ -1,0 +1,10 @@
+{
+  "name": "Treino de Canto",
+  "short_name": "Canto",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "background_color": "#fafaf7",
+  "theme_color": "#fafaf7",
+  "lang": "pt-BR",
+  "icons": [{ "src": "icone.svg", "sizes": "any", "type": "image/svg+xml" }]
+}
