@@ -270,7 +270,8 @@ let silencioAte = 0;   // ignora o microfone enquanto o teclado toca (evita ouvi
 
 // iPhone: sem isto o som do site fica mudo com a chave do silencioso ligada
 function desbloquearSomIOS() {
-  if (window.__somLiberado) return; window.__somLiberado = true;
+  if (window.__somLiberado) return;
+  if (window.__audioMudo) { window.__audioMudo.play().then(() => window.__somLiberado = true).catch(() => {}); return; }
   try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch (e) {}
   // toca um audio HTML silencioso em loop: faz o iPhone tratar o site como "reproducao de midia"
   const sr = 8000, n = sr / 2, b = new ArrayBuffer(44 + n * 2), v = new DataView(b);
@@ -279,7 +280,8 @@ function desbloquearSomIOS() {
   v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, sr, true); v.setUint32(28, sr * 2, true);
   v.setUint16(32, 2, true); v.setUint16(34, 16, true); w(36, 'data'); v.setUint32(40, n * 2, true);
   const a = new Audio(URL.createObjectURL(new Blob([b], { type: 'audio/wav' })));
-  a.loop = true; a.setAttribute('playsinline', ''); a.play().catch(() => {});
+  a.loop = true; a.setAttribute('playsinline', ''); window.__audioMudo = a;
+  a.play().then(() => window.__somLiberado = true).catch(() => {});
 }
 
 function garantirCtx() {
@@ -311,11 +313,17 @@ const AMOSTRAS = {};
   nomes.push('C7');
   for (const nm of nomes) { const [, n, o] = nm.match(/^([A-Z]s?)(\d)$/); AMOSTRAS[(+o + 1) * 12 + base[n]] = { arq: `piano/${nm}.mp3` }; }
 })();
+// baixa os arquivos assim que a pagina abre (nao precisa de toque); prepara o som no primeiro toque
+for (const a of Object.values(AMOSTRAS)) a.dados = fetch(a.arq).then(r => r.arrayBuffer()).catch(() => null);
 function carregarAmostra(a) {
-  if (!a.prom) a.prom = fetch(a.arq).then(r => r.arrayBuffer()).then(b => new Promise((ok, erro) => ctx.decodeAudioData(b, ok, erro))).then(buf => {
-    let pk = 0; const c = buf.getChannelData(0); for (let i = 0; i < c.length; i++) pk = Math.max(pk, Math.abs(c[i]));
-    a.norm = pk ? 1 / pk : 1; a.buf = buf; return buf;
-  });
+  if (!a.prom) a.prom = a.dados.then(b => b || fetch(a.arq).then(r => r.arrayBuffer()))
+    .then(b => new Promise((ok, erro) => ctx.decodeAudioData(b, ok, erro)))
+    .then(buf => {
+      const c = buf.getChannelData(0); let pk = 0;
+      for (let i = 0; i < c.length; i++) pk = Math.max(pk, Math.abs(c[i]));
+      let ini = 0; while (ini < c.length && Math.abs(c[ini]) < pk * 0.05) ini++;   // pula o silencio do comeco do mp3
+      a.ini = Math.max(0, ini - 40) / buf.sampleRate; a.norm = pk ? 1 / pk : 1; a.buf = buf; return buf;
+    });
   return a.prom;
 }
 function amostraPerto(m) {
@@ -324,9 +332,9 @@ function amostraPerto(m) {
   return melhor;
 }
 function precarregarPiano() {
-  const fx = FAIXAS[P.faixa];
-  const perto = [...new Set(Array.from({ length: fx.max - fx.min + 1 }, (_, i) => amostraPerto(fx.min + i)))];
-  perto.forEach(k => carregarAmostra(AMOSTRAS[k]).catch(() => {}));
+  const todas = Object.values(AMOSTRAS);
+  Promise.allSettled(todas.map(carregarAmostra)).then(() => { $('refTocar').textContent = '▶ Tocar'; });
+  $('refTocar').textContent = 'Carregando...';
 }
 
 function tocarNota(m, dur = 1.2) {
@@ -334,7 +342,7 @@ function tocarNota(m, dur = 1.2) {
   if (ctx.state !== 'running') { ctx.resume().then(() => tocarNota(m, dur)); return; }
   const k = amostraPerto(m), a = AMOSTRAS[k];
   if (!a.buf) { silencioAte = ctx.currentTime + 0.6; carregarAmostra(a).then(() => tocarNota(m, dur)).catch(() => aviso('Não consegui carregar o som do piano. Confira a internet.')); return; }
-  const t = ctx.currentTime + 0.01;
+  const t = ctx.currentTime;
   const src = ctx.createBufferSource(); src.buffer = a.buf;
   src.playbackRate.value = Math.pow(2, (m - k) / 12);
   const env = ctx.createGain();
@@ -343,7 +351,7 @@ function tocarNota(m, dur = 1.2) {
   env.gain.setValueAtTime(g, t + dur - 0.15);
   env.gain.linearRampToValueAtTime(0.0001, t + dur);
   src.connect(env).connect(master);
-  src.start(t); src.stop(t + dur + 0.05);
+  src.start(t, a.ini); src.stop(t + dur + 0.05);
   silencioAte = t + dur + 0.12;
   destacarTecla(m);
 }
@@ -707,26 +715,27 @@ function aviso(t) { const el = $('toast'); el.textContent = t; el.classList.add(
 
 $('btnMic').onclick = ligarMic;
 $('btnGravar').onclick = () => GRAV.rec ? pararGravacao() : iniciarGravacao(EX.rodando ? `${EX.def.nome} ${nomeNota(EX.inicio)}` : 'Treino livre');
-$('refTocar').onclick = () => tocarNota(P.ref, 1.2);
-$('refMenos').onclick = () => { P.ref = Math.max(24, P.ref - 1); salvarPref(); atualizarRef(); tocarNota(P.ref); };
-$('refMais').onclick = () => { P.ref = Math.min(96, P.ref + 1); salvarPref(); atualizarRef(); tocarNota(P.ref); };
+$('refTocar').onpointerdown = () => tocarNota(P.ref, 1.2);
+$('refMenos').onpointerdown = () => { P.ref = Math.max(24, P.ref - 1); salvarPref(); atualizarRef(); tocarNota(P.ref); };
+$('refMais').onpointerdown = () => { P.ref = Math.min(96, P.ref + 1); salvarPref(); atualizarRef(); tocarNota(P.ref); };
 $('refAlvo').onchange = () => { afSegurou = 0; $('afSegura').style.width = '0'; $('afSeguraWrap').style.visibility = $('refAlvo').checked ? 'visible' : 'hidden'; };
 $('faixa').onchange = e => { P.faixa = e.target.value; P.inicio = FAIXAS[P.faixa].inicio; P.ref = P.inicio; salvarPref(); montarOpcoes(); montarTeclado(); };
-$('iniMenos').onclick = () => { P.inicio--; salvarPref(); $('iniNome').textContent = nomeNota(P.inicio); tocarNota(P.inicio); };
-$('iniMais').onclick = () => { P.inicio++; salvarPref(); $('iniNome').textContent = nomeNota(P.inicio); tocarNota(P.inicio); };
-$('iniOuvir').onclick = () => tocarNota(P.inicio);
+$('iniMenos').onpointerdown = () => { P.inicio--; salvarPref(); $('iniNome').textContent = nomeNota(P.inicio); tocarNota(P.inicio); };
+$('iniMais').onpointerdown = () => { P.inicio++; salvarPref(); $('iniNome').textContent = nomeNota(P.inicio); tocarNota(P.inicio); };
+$('iniOuvir').onpointerdown = () => tocarNota(P.inicio);
 $('tol').onchange = e => { P.tol = +e.target.value; salvarPref(); };
 $('tocarCada').onchange = e => { P.tocarCada = e.target.checked; salvarPref(); };
 $('gravarAuto').onchange = e => { P.gravarAuto = e.target.checked; salvarPref(); };
 $('exComecar').onclick = comecarExercicio;
-$('exOuvir').onclick = () => tocarNota(EX.notas[EX.idx]);
+$('exOuvir').onpointerdown = () => tocarNota(EX.notas[EX.idx]);
 $('exPular').onclick = () => proximaNota(true);
 $('exParar').onclick = () => terminarExercicio(false);
 $('fimAcima').onclick = () => { P.inicio++; salvarPref(); $('iniNome').textContent = nomeNota(P.inicio); comecarExercicio(); };
 $('fimRepetir').onclick = comecarExercicio;
 $('fimVoltar').onclick = () => { $('exFim').style.display = 'none'; $('exConfig').style.display = 'block'; };
 
-document.addEventListener('pointerdown', garantirCtx, { once: true, capture: true });
+// libera o audio no primeiro toque (o iPhone so aceita em alguns tipos de toque, entao escuta todos)
+['pointerdown', 'touchend', 'click'].forEach(ev => document.addEventListener(ev, garantirCtx, { capture: true, passive: true }));
 montarOpcoes();
 montarTeclado();
 </script>
