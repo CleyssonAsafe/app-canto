@@ -126,6 +126,7 @@
       <button id="refMais" aria-label="Meio tom acima">+</button>
       <button class="ok cresce" id="refTocar">▶ Tocar</button>
     </div>
+    <div class="aviso" style="margin-top:8px">Não ouviu? Suba o volume e, no iPhone, tire do modo silencioso.</div>
     <label class="chk aviso" style="margin-top:10px"><input type="checkbox" id="refAlvo" checked> Medir a afinação contra esta nota (fique nela até acertar)</label>
     <div class="teclado-wrap" style="margin-top:12px"><div class="teclado" id="teclado"></div></div>
   </div>
@@ -267,35 +268,63 @@ const salvarPref = () => localStorage.setItem('canto.pref', JSON.stringify(P));
 let ctx, master, recDest, micStream, analyser, buf;
 let silencioAte = 0;   // ignora o microfone enquanto o teclado toca (evita ouvir o proprio alto-falante)
 
+// iPhone: sem isto o som do site fica mudo com a chave do silencioso ligada
+function desbloquearSomIOS() {
+  if (window.__somLiberado) return; window.__somLiberado = true;
+  try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch (e) {}
+  // toca um audio HTML silencioso em loop: faz o iPhone tratar o site como "reproducao de midia"
+  const sr = 8000, n = sr / 2, b = new ArrayBuffer(44 + n * 2), v = new DataView(b);
+  const w = (o, t) => [...t].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
+  w(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); w(8, 'WAVEfmt '); v.setUint32(16, 16, true);
+  v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, sr, true); v.setUint32(28, sr * 2, true);
+  v.setUint16(32, 2, true); v.setUint16(34, 16, true); w(36, 'data'); v.setUint32(40, n * 2, true);
+  const a = new Audio(URL.createObjectURL(new Blob([b], { type: 'audio/wav' })));
+  a.loop = true; a.setAttribute('playsinline', ''); a.play().catch(() => {});
+}
+
 function garantirCtx() {
+  desbloquearSomIOS();
   if (!ctx) {
     ctx = new (window.AudioContext || window.webkitAudioContext)();
-    master = ctx.createGain(); master.gain.value = 0.55;
-    master.connect(ctx.destination);
+    // volume no maximo: ganho alto + limitador suave (tanh) que segura o pico perto de 0 dB sem estourar
+    master = ctx.createGain(); master.gain.value = 1.0;
+    const empurra = ctx.createGain(); empurra.gain.value = 3.2;
+    const limita = ctx.createWaveShaper(); const curva = new Float32Array(2048);
+    for (let i = 0; i < curva.length; i++) { const x = i / (curva.length - 1) * 2 - 1; curva[i] = Math.tanh(x * 1.6) / Math.tanh(1.6) * 0.9; }
+    limita.curve = curva; limita.oversample = '4x';
+    master.connect(empurra).connect(limita).connect(ctx.destination);
+    window.__saida = limita;
     recDest = ctx.createMediaStreamDestination();
-    master.connect(recDest);   // a nota de referencia entra na gravacao tambem
+    const naGravacao = ctx.createGain(); naGravacao.gain.value = 0.35;   // na gravacao o teclado fica mais baixo que a voz
+    master.connect(naGravacao).connect(recDest);
   }
-  if (ctx.state === 'suspended') ctx.resume();
+  if (ctx.state !== 'running') ctx.resume();
 }
 
 function tocarNota(m, dur = 1.0) {
   garantirCtx();
+  if (ctx.state !== 'running') { ctx.resume().then(() => tocarNota(m, dur)); return; }
   const t = ctx.currentTime + 0.01, f = freqDe(m);
   const env = ctx.createGain();
   env.gain.setValueAtTime(0, t);
-  env.gain.linearRampToValueAtTime(0.9, t + 0.008);
-  env.gain.exponentialRampToValueAtTime(0.35, t + 0.25);
-  env.gain.exponentialRampToValueAtTime(0.18, t + dur - 0.08);
+  env.gain.linearRampToValueAtTime(1.0, t + 0.008);
+  env.gain.exponentialRampToValueAtTime(0.75, t + 0.25);
+  env.gain.exponentialRampToValueAtTime(0.55, t + dur - 0.08);
   env.gain.linearRampToValueAtTime(0.0001, t + dur);
+  // timbre brilhante: alto-falante de celular nao toca grave, entao a nota precisa de muitos harmonicos
+  // (o ouvido reconhece a mesma nota pelos harmonicos, mesmo sem o grave)
+  const nH = Math.max(8, Math.min(40, Math.floor(6000 / f)));
+  const re = new Float32Array(nH + 1), im = new Float32Array(nH + 1);
+  for (let h = 1; h <= nH; h++) im[h] = 1 / Math.pow(h, 0.75);
+  const onda = ctx.createPeriodicWave(re, im);
+  const o = ctx.createOscillator(); o.setPeriodicWave(onda); o.frequency.value = f;
+  const graveMenos = ctx.createBiquadFilter(); graveMenos.type = 'lowshelf'; graveMenos.frequency.value = 320; graveMenos.gain.value = -14;
+  const brilho = ctx.createBiquadFilter(); brilho.type = 'peaking'; brilho.frequency.value = 2000; brilho.Q.value = 0.6; brilho.gain.value = 10;
   const filtro = ctx.createBiquadFilter(); filtro.type = 'lowpass';
-  filtro.frequency.setValueAtTime(Math.min(8000, f * 9), t);
-  filtro.frequency.exponentialRampToValueAtTime(Math.min(4000, f * 3), t + dur);
-  [[1, 0.6, 'triangle'], [2, 0.28, 'sine'], [3, 0.12, 'sine'], [4, 0.06, 'sine']].forEach(([h, g, tipo]) => {
-    const o = ctx.createOscillator(); o.type = tipo; o.frequency.value = f * h;
-    const gg = ctx.createGain(); gg.gain.value = g;
-    o.connect(gg).connect(filtro); o.start(t); o.stop(t + dur + 0.05);
-  });
-  filtro.connect(env).connect(master);
+  filtro.frequency.setValueAtTime(7000, t);
+  filtro.frequency.exponentialRampToValueAtTime(3500, t + dur);
+  o.connect(graveMenos).connect(brilho).connect(filtro).connect(env).connect(master);
+  o.start(t); o.stop(t + dur + 0.05);
   silencioAte = t + dur + 0.12;
   destacarTecla(m);
 }
@@ -678,6 +707,7 @@ $('fimAcima').onclick = () => { P.inicio++; salvarPref(); $('iniNome').textConte
 $('fimRepetir').onclick = comecarExercicio;
 $('fimVoltar').onclick = () => { $('exFim').style.display = 'none'; $('exConfig').style.display = 'block'; };
 
+document.addEventListener('pointerdown', garantirCtx, { once: true, capture: true });
 montarOpcoes();
 montarTeclado();
 </script>
