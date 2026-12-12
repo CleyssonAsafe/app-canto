@@ -16,3 +16,6 @@ Abrir http://localhost:8765
 
 ## Celular
 O microfone só funciona em endereço https. Precisa hospedar a pasta em algum lugar com https e depois, no celular, "Adicionar à tela de início".
+
+## Créditos
+Som de piano: Salamander Grand Piano, de Alexander Holm (CC-BY 3.0). Ver `piano/CREDITOS.txt`.

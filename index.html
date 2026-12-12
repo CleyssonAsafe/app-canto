@@ -288,7 +288,7 @@ function garantirCtx() {
     ctx = new (window.AudioContext || window.webkitAudioContext)();
     // volume no maximo: ganho alto + limitador suave (tanh) que segura o pico perto de 0 dB sem estourar
     master = ctx.createGain(); master.gain.value = 1.0;
-    const empurra = ctx.createGain(); empurra.gain.value = 3.2;
+    const empurra = ctx.createGain(); empurra.gain.value = 1.8;
     const limita = ctx.createWaveShaper(); const curva = new Float32Array(2048);
     for (let i = 0; i < curva.length; i++) { const x = i / (curva.length - 1) * 2 - 1; curva[i] = Math.tanh(x * 1.6) / Math.tanh(1.6) * 0.9; }
     limita.curve = curva; limita.oversample = '4x';
@@ -299,32 +299,51 @@ function garantirCtx() {
     master.connect(naGravacao).connect(recDest);
   }
   if (ctx.state !== 'running') ctx.resume();
+  if (!window.__pianoPedido) { window.__pianoPedido = true; precarregarPiano(); }
 }
 
-function tocarNota(m, dur = 1.0) {
+/* piano de verdade: gravacoes do Salamander Grand Piano (uma a cada 3 semitons, o resto ajusta a velocidade) */
+const AMOSTRAS = {};
+(() => {
+  const base = { C: 0, Ds: 3, Fs: 6, A: 9 };
+  const nomes = ['A1'];
+  for (let o = 2; o <= 6; o++) for (const n of ['C', 'Ds', 'Fs', 'A']) nomes.push(n + o);
+  nomes.push('C7');
+  for (const nm of nomes) { const [, n, o] = nm.match(/^([A-Z]s?)(\d)$/); AMOSTRAS[(+o + 1) * 12 + base[n]] = { arq: `piano/${nm}.mp3` }; }
+})();
+function carregarAmostra(a) {
+  if (!a.prom) a.prom = fetch(a.arq).then(r => r.arrayBuffer()).then(b => new Promise((ok, erro) => ctx.decodeAudioData(b, ok, erro))).then(buf => {
+    let pk = 0; const c = buf.getChannelData(0); for (let i = 0; i < c.length; i++) pk = Math.max(pk, Math.abs(c[i]));
+    a.norm = pk ? 1 / pk : 1; a.buf = buf; return buf;
+  });
+  return a.prom;
+}
+function amostraPerto(m) {
+  let melhor = null;
+  for (const k of Object.keys(AMOSTRAS)) if (melhor === null || Math.abs(k - m) < Math.abs(melhor - m)) melhor = +k;
+  return melhor;
+}
+function precarregarPiano() {
+  const fx = FAIXAS[P.faixa];
+  const perto = [...new Set(Array.from({ length: fx.max - fx.min + 1 }, (_, i) => amostraPerto(fx.min + i)))];
+  perto.forEach(k => carregarAmostra(AMOSTRAS[k]).catch(() => {}));
+}
+
+function tocarNota(m, dur = 1.2) {
   garantirCtx();
   if (ctx.state !== 'running') { ctx.resume().then(() => tocarNota(m, dur)); return; }
-  const t = ctx.currentTime + 0.01, f = freqDe(m);
+  const k = amostraPerto(m), a = AMOSTRAS[k];
+  if (!a.buf) { silencioAte = ctx.currentTime + 0.6; carregarAmostra(a).then(() => tocarNota(m, dur)).catch(() => aviso('Não consegui carregar o som do piano. Confira a internet.')); return; }
+  const t = ctx.currentTime + 0.01;
+  const src = ctx.createBufferSource(); src.buffer = a.buf;
+  src.playbackRate.value = Math.pow(2, (m - k) / 12);
   const env = ctx.createGain();
-  env.gain.setValueAtTime(0, t);
-  env.gain.linearRampToValueAtTime(1.0, t + 0.008);
-  env.gain.exponentialRampToValueAtTime(0.75, t + 0.25);
-  env.gain.exponentialRampToValueAtTime(0.55, t + dur - 0.08);
+  const g = a.norm * 0.85;   // toda gravacao no mesmo volume, perto do maximo
+  env.gain.setValueAtTime(g, t);
+  env.gain.setValueAtTime(g, t + dur - 0.15);
   env.gain.linearRampToValueAtTime(0.0001, t + dur);
-  // timbre brilhante: alto-falante de celular nao toca grave, entao a nota precisa de muitos harmonicos
-  // (o ouvido reconhece a mesma nota pelos harmonicos, mesmo sem o grave)
-  const nH = Math.max(8, Math.min(40, Math.floor(6000 / f)));
-  const re = new Float32Array(nH + 1), im = new Float32Array(nH + 1);
-  for (let h = 1; h <= nH; h++) im[h] = 1 / Math.pow(h, 0.75);
-  const onda = ctx.createPeriodicWave(re, im);
-  const o = ctx.createOscillator(); o.setPeriodicWave(onda); o.frequency.value = f;
-  const graveMenos = ctx.createBiquadFilter(); graveMenos.type = 'lowshelf'; graveMenos.frequency.value = 320; graveMenos.gain.value = -14;
-  const brilho = ctx.createBiquadFilter(); brilho.type = 'peaking'; brilho.frequency.value = 2000; brilho.Q.value = 0.6; brilho.gain.value = 10;
-  const filtro = ctx.createBiquadFilter(); filtro.type = 'lowpass';
-  filtro.frequency.setValueAtTime(7000, t);
-  filtro.frequency.exponentialRampToValueAtTime(3500, t + dur);
-  o.connect(graveMenos).connect(brilho).connect(filtro).connect(env).connect(master);
-  o.start(t); o.stop(t + dur + 0.05);
+  src.connect(env).connect(master);
+  src.start(t); src.stop(t + dur + 0.05);
   silencioAte = t + dur + 0.12;
   destacarTecla(m);
 }
