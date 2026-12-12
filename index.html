@@ -272,7 +272,7 @@ let silencioAte = 0;   // ignora o microfone enquanto o teclado toca (evita ouvi
 function desbloquearSomIOS() {
   if (window.__somLiberado) return;
   if (window.__audioMudo) { window.__audioMudo.play().then(() => window.__somLiberado = true).catch(() => {}); return; }
-  try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch (e) {}
+  try { if (navigator.audioSession && !micStream) navigator.audioSession.type = 'playback'; } catch (e) {}
   // toca um audio HTML silencioso em loop: faz o iPhone tratar o site como "reproducao de midia"
   const sr = 8000, n = sr / 2, b = new ArrayBuffer(44 + n * 2), v = new DataView(b);
   const w = (o, t) => [...t].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
@@ -356,20 +356,42 @@ function tocarNota(m, dur = 1.2) {
   destacarTecla(m);
 }
 
+function erroMic(t) {
+  $('afEstado').textContent = t; $('afEstado').style.color = 'var(--bad)'; $('afEstado').style.fontSize = '15px';
+  if (!$('aba-afinador').classList.contains('ativa')) aviso(t);
+}
 async function ligarMic() {
-  garantirCtx();
   if (micStream) return true;
+  // iPhone: em modo "playback" o microfone fica bloqueado; precisa ser "tocar e gravar"
+  try { if (navigator.audioSession) navigator.audioSession.type = 'play-and-record'; } catch (e) {}
+  garantirCtx();
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    erroMic('Este navegador não deixa usar o microfone. Abra o link direto no Safari (iPhone) ou no Chrome (Android).');
+    return false;
+  }
   try {
     micStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
   } catch (e) {
-    aviso('Não consegui acessar o microfone. Libere o microfone para este site nas configurações do navegador.');
-    return false;
+    try { micStream = await navigator.mediaDevices.getUserMedia({ audio: true }); }   // segunda tentativa, pedido simples
+    catch (e2) {
+      const nome = e2.name || e.name || 'Erro';
+      if (nome === 'NotAllowedError' || nome === 'SecurityError')
+        erroMic('O microfone foi bloqueado para este site. No iPhone: toque em "aA" na barra de endereço > Ajustes do Site > Microfone > Permitir, e recarregue. No Android: toque no cadeado ao lado do endereço > Permissões > Microfone.');
+      else if (nome === 'NotFoundError')
+        erroMic('Nenhum microfone encontrado neste aparelho.');
+      else if (nome === 'NotReadableError' || nome === 'AbortError')
+        erroMic('O microfone está em uso por outro app (ligação, gravador, WhatsApp). Feche o outro app e tente de novo.');
+      else erroMic('Não consegui ligar o microfone.');
+      $('afSub').textContent = `Erro do navegador: ${nome}${e2.message ? ' (' + e2.message + ')' : ''}`;
+      return false;
+    }
   }
   const src = ctx.createMediaStreamSource(micStream);
   analyser = ctx.createAnalyser(); analyser.fftSize = 2048;
   buf = new Float32Array(analyser.fftSize);
   src.connect(analyser);
   src.connect(recDest);
+  $('afEstado').style.fontSize = ''; $('afEstado').textContent = '';
   $('btnMic').textContent = 'Microfone ligado';
   $('btnMic').disabled = true;
   $('afSub').textContent = 'Cante uma nota';
